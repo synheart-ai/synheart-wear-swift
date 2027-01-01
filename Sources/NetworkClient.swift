@@ -8,14 +8,17 @@ internal class NetworkClient {
     private let baseURL: URL
     private let session: URLSession
     private let timeout: TimeInterval
+    private let auth: WearRequestAuth?
     
     /// Initialize the network client
     ///
     /// - Parameters:
     ///   - baseURL: Base URL for the Wear Service API
     ///   - timeout: Request timeout in seconds (default: 30)
-    init(baseURL: URL, timeout: TimeInterval = 30.0) {
-        self.baseURL = baseURL
+    ///   - auth: How requests identify the app
+    init(baseURL: URL, timeout: TimeInterval = 30.0, auth: WearRequestAuth? = nil) {
+        self.baseURL = Self.normalized(baseURL)
+        self.auth = auth
         self.timeout = timeout
 
         let configuration = URLSessionConfiguration.default
@@ -28,8 +31,9 @@ internal class NetworkClient {
     /// MockURLProtocol-registered configuration) so tests can exercise
     /// the full network → JSON-decode → SDK-error-mapping path
     /// against canned HTTP responses, without hitting the real wire.
-    internal init(baseURL: URL, session: URLSession, timeout: TimeInterval = 30.0) {
-        self.baseURL = baseURL
+    internal init(baseURL: URL, session: URLSession, timeout: TimeInterval = 30.0, auth: WearRequestAuth? = nil) {
+        self.baseURL = Self.normalized(baseURL)
+        self.auth = auth
         self.timeout = timeout
         self.session = session
     }
@@ -45,22 +49,7 @@ internal class NetworkClient {
         path: String,
         queryParameters: [String: String]? = nil
     ) async throws -> T {
-        var url = baseURL.appendingPathComponent(path)
-        
-        // Add query parameters if provided
-        if let queryParams = queryParameters, !queryParams.isEmpty {
-            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            components?.queryItems = queryParams.map { URLQueryItem(name: $0.key, value: $0.value) }
-            if let finalURL = components?.url {
-                url = finalURL
-            }
-        }
-        
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        
+        let request = makeRequest(method: "GET", path: path, queryParameters: queryParameters)
         return try await performRequest(request: request)
     }
     
@@ -77,22 +66,8 @@ internal class NetworkClient {
         body: B,
         queryParameters: [String: String]? = nil
     ) async throws -> T {
-        var url = baseURL.appendingPathComponent(path)
-        
-        // Add query parameters if provided
-        if let queryParams = queryParameters, !queryParams.isEmpty {
-            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            components?.queryItems = queryParams.map { URLQueryItem(name: $0.key, value: $0.value) }
-            if let finalURL = components?.url {
-                url = finalURL
-            }
-        }
-        
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        
+        var request = makeRequest(method: "POST", path: path, queryParameters: queryParameters)
+
         // Encode body
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -112,37 +87,89 @@ internal class NetworkClient {
         path: String,
         queryParameters: [String: String]? = nil
     ) async throws -> T {
-        var url = baseURL.appendingPathComponent(path)
-        
-        // Add query parameters if provided
-        if let queryParams = queryParameters, !queryParams.isEmpty {
-            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            components?.queryItems = queryParams.map { URLQueryItem(name: $0.key, value: $0.value) }
-            if let finalURL = components?.url {
-                url = finalURL
-            }
-        }
-        
-        var request = URLRequest(url: url)
-        request.httpMethod = "DELETE"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        
+        let request = makeRequest(method: "DELETE", path: path, queryParameters: queryParameters)
         return try await performRequest(request: request)
     }
-    
+
+    /// Perform a request and return the reply whatever its status, for callers
+    /// that read the status themselves.
+    func send(
+        method: String,
+        path: String,
+        queryParameters: [String: String]? = nil
+    ) async throws -> (statusCode: Int, body: Data) {
+        let request = makeRequest(method: method, path: path, queryParameters: queryParameters)
+        let (data, response) = try await load(request)
+        return (response.statusCode, data)
+    }
+
     // MARK: - Private Methods
-    
-    /// Perform the actual HTTP request
-    private func performRequest<T: Decodable>(request: URLRequest) async throws -> T {
+
+    /// The routes carry the version, so a base URL that ends in it is accepted too.
+    private static func normalized(_ url: URL) -> URL {
+        url.lastPathComponent == "v1" ? url.deletingLastPathComponent() : url
+    }
+
+    private func makeRequest(
+        method: String,
+        path: String,
+        queryParameters: [String: String]?
+    ) -> URLRequest {
+        var url = baseURL.appendingPathComponent(path)
+        if let queryParameters, !queryParameters.isEmpty,
+           var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            components.queryItems = queryParameters
+                .sorted { $0.key < $1.key }
+                .map { URLQueryItem(name: $0.key, value: $0.value) }
+            // URLComponents leaves "+" as it is, which a server reads as a space.
+            components.percentEncodedQuery = components.percentEncodedQuery?
+                .replacingOccurrences(of: "+", with: "%2B")
+            url = components.url ?? url
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    /// Authenticates and sends a request.
+    private func load(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         do {
+            var request = request
+            for (name, value) in try await auth?.headers(for: request) ?? [:] {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
             let (data, response) = try await session.data(for: request)
-            
-            // Check HTTP response
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw NetworkError.invalidResponse
             }
-            
+            return (data, httpResponse)
+        } catch let error as NetworkError {
+            throw error
+        } catch let urlError as URLError {
+            // Handle URL errors (network issues, timeouts, etc.)
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost:
+                throw NetworkError.noConnection
+            case .timedOut:
+                throw NetworkError.timeout
+            case .cannotFindHost, .cannotConnectToHost:
+                throw NetworkError.hostUnreachable
+            default:
+                throw NetworkError.urlError(urlError)
+            }
+        } catch {
+            throw NetworkError.unknown(error)
+        }
+    }
+
+    /// Perform the actual HTTP request
+    private func performRequest<T: Decodable>(request: URLRequest) async throws -> T {
+        do {
+            let (data, httpResponse) = try await load(request)
+
             // Handle HTTP status codes
             switch httpResponse.statusCode {
             case 200...299:
@@ -205,18 +232,6 @@ internal class NetworkClient {
             
         } catch let error as NetworkError {
             throw error
-        } catch let urlError as URLError {
-            // Handle URL errors (network issues, timeouts, etc.)
-            switch urlError.code {
-            case .notConnectedToInternet, .networkConnectionLost:
-                throw NetworkError.noConnection
-            case .timedOut:
-                throw NetworkError.timeout
-            case .cannotFindHost, .cannotConnectToHost:
-                throw NetworkError.hostUnreachable
-            default:
-                throw NetworkError.urlError(urlError)
-            }
         } catch {
             throw NetworkError.unknown(error)
         }

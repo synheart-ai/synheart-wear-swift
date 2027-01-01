@@ -7,7 +7,7 @@ Two test patterns coexist; pick the right one for what you're verifying.
 Most existing tests (`WhoopProviderTests`, `FitbitProviderTests`, `OuraProviderTests`, etc.) construct a provider with the public initializer and exercise its state transitions, OAuth flow shape, and local persistence directly. Fast, deterministic, no networking.
 
 Use this pattern for:
-- Provider state transitions (`isConnected()` before/after `connectWithCode`)
+- Provider state transitions (`isConnected()` before/after the sign-in redirect)
 - OAuth flow shape (which API method is called, with what arguments)
 - Local persistence (keychain writes)
 - Error mapping that originates from the public API surface

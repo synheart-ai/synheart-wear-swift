@@ -1,9 +1,4 @@
 import Foundation
-#if canImport(UIKit)
-import UIKit
-#elseif canImport(AppKit)
-import AppKit
-#endif
 
 /// Garmin wearable device provider
 ///
@@ -56,11 +51,11 @@ public class GarminProvider: WearableProvider {
     /// API client for making requests to Wear Service
     private let api: WearServiceAPI
 
+    /// Connecting, disconnecting and listing
+    private let cloud: VendorCloud
+
     /// Keychain service name for storing user ID
     private let keychainService: String
-
-    /// State parameter for OAuth flow (CSRF protection)
-    private var oauthState: String?
 
     // MARK: - Initialization
 
@@ -70,18 +65,40 @@ public class GarminProvider: WearableProvider {
     ///   - appId: Application ID for the Wear Service
     ///   - baseUrl: Base URL for the Wear Service API (default: production URL)
     ///   - redirectUri: Deep link URI for OAuth callback (default: "synheart://oauth/callback")
+    ///   - apiKey: App key, sent with every request unless `signRequest` is set
+    ///   - projectId: Project to read vendor data from
+    ///   - signRequest: Signs each request instead of sending the app id and key
     public init(
         appId: String,
         baseUrl: URL? = nil,
-        redirectUri: String = "synheart://oauth/callback"
+        redirectUri: String = "synheart://oauth/callback",
+        apiKey: String? = nil,
+        projectId: String? = nil,
+        signRequest: WearRequestSigner? = nil
     ) {
         self.appId = appId
         self.baseUrl = baseUrl ?? URL(string: "https://api.synheart.ai/wear")!
         self.redirectUri = redirectUri
-        self.api = WearServiceAPI(baseURL: self.baseUrl)
+        self.api = WearServiceAPI(
+            baseURL: self.baseUrl,
+            auth: WearRequestAuth(appId: appId, apiKey: apiKey, signRequest: signRequest),
+            projectId: projectId
+        )
+        self.cloud = VendorCloud(vendor: "garmin", api: api, appId: appId, redirectUri: redirectUri)
         self.keychainService = "ai.synheart.wear.garmin"
 
         // Try to load existing user ID from keychain
+        self.userId = loadUserId()
+    }
+
+    /// Test seam: inject a pre-built WearServiceAPI.
+    internal init(appId: String, redirectUri: String, api: WearServiceAPI) {
+        self.appId = appId
+        self.baseUrl = URL(string: "https://api.synheart.ai/wear")!
+        self.redirectUri = redirectUri
+        self.api = api
+        self.cloud = VendorCloud(vendor: "garmin", api: api, appId: appId, redirectUri: redirectUri)
+        self.keychainService = "ai.synheart.wear.garmin"
         self.userId = loadUserId()
     }
 
@@ -97,57 +114,47 @@ public class GarminProvider: WearableProvider {
         return userId
     }
 
-    /// Connect the user's Garmin account (initiates OAuth flow)
+    /// Start connecting the user's Garmin account, in the browser.
     ///
-    /// This method will:
-    /// 1. Generate a state parameter for CSRF protection
-    /// 2. Get authorization URL from Wear Service
-    /// 3. Open browser for user to authorize
+    /// The wear service finishes the sign-in and returns to the redirect URI;
+    /// pass that deep link to `handleDeepLinkCallback(_:)`.
     ///
-    /// After user authorizes, Garmin redirects to service HTTPS URL,
-    /// then service redirects to app's deep link with success/error.
-    ///
-    /// - Throws: SynheartWearError if connection fails
+    /// - Throws: SynheartWearError if the sign-in can't be started
     public func connect() async throws {
-        // Generate state parameter for CSRF protection
-        let state = generateState()
-        oauthState = state
+        try await connect(userId: userId)
+    }
 
-        // Store state temporarily (will be validated in connectWithCode)
-        UserDefaults().set(state, forKey: stateKey)
+    /// Start connecting, naming your own id for the user.
+    ///
+    /// - Parameter userId: Your app's id for the user, or nil to let the
+    ///   service choose
+    public func connect(userId: String?) async throws {
+        try await VendorCloud.open(authorizationURL(userId: userId))
+    }
 
-        do {
-            // Get authorization URL from Wear Service
-            // The service handles PKCE code_verifier/challenge generation
-            let response = try await api.getGarminAuthorizationURL(
-                redirectUri: redirectUri,
-                state: state,
-                appId: appId,
-                userId: userId
-            )
+    /// The sign-in page, for an app that shows it itself, for example in an
+    /// `ASWebAuthenticationSession`.
+    public func authorizationURL(userId: String? = nil) async throws -> URL {
+        try await cloud.authorizationURL(userId: userId)
+    }
 
-            // Open authorization URL in browser
-            let url = try vendorAuthorizationURL(response.authorizationUrl)
+    /// Mark `userId` as connected, for an app that reads the redirect itself
+    /// instead of passing it to `handleDeepLinkCallback(_:)`.
+    public func markConnected(userId: String) {
+        self.userId = userId
+        saveUserId(userId)
+    }
 
-            #if os(iOS)
-            await MainActor.run {
-                if UIApplication.shared.canOpenURL(url) {
-                    UIApplication.shared.open(url)
-                }
-            }
-            #elseif canImport(AppKit)
-            // macOS: Use NSWorkspace
-            NSWorkspace.shared.open(url)
-            #else
-            // Fallback for other platforms (watchOS, etc.)
-            throw SynheartWearError.apiError("Cannot open URL on this platform")
-            #endif
-
-        } catch let error as NetworkError {
-            throw convertNetworkError(error)
-        } catch {
-            throw SynheartWearError.apiError(error.localizedDescription)
-        }
+    /// Read the redirect that ends the sign-in.
+    ///
+    /// - Parameter url: The deep link your app was opened with
+    /// - Returns: The connected user id, or nil when `url` is not such a redirect
+    /// - Throws: SynheartWearError if the sign-in failed
+    @discardableResult
+    public func handleDeepLinkCallback(_ url: URL) throws -> String? {
+        guard let connected = try cloud.connectedUserId(from: url) else { return nil }
+        markConnected(userId: connected)
+        return connected
     }
 
     /// Complete the OAuth connection from deep link callback
@@ -162,31 +169,13 @@ public class GarminProvider: WearableProvider {
     ///
     /// - Parameters:
     ///   - code: User ID from deep link callback (for Garmin, code is actually userId)
-    ///   - state: State parameter from deep link (for validation)
+    ///   - state: State parameter from deep link (not used)
     ///   - redirectUri: The redirect URI that was used in the authorization request
     /// - Throws: SynheartWearError if connection fails
     public func connectWithCode(code: String, state: String, redirectUri: String) async throws {
-        // Validate that an OAuth flow was initiated
-        guard UserDefaults().string(forKey: stateKey) != nil else {
-            throw SynheartWearError.notConnected
-        }
-
-        // Validate state parameter (CSRF protection)
-        // For Garmin, state validation is less strict since state may be encoded differently
-        if let storedState = UserDefaults().string(forKey: stateKey),
-           storedState != state {
-            print("[GarminProvider] Warning: State mismatch - saved: \(storedState), received: \(state)")
-            // Don't throw for Garmin since state is encoded differently in intermediate redirect
-        }
-
-        // Clear stored state
-        UserDefaults().removeObject(forKey: stateKey)
-        oauthState = nil
-
         // For Garmin, the 'code' parameter is actually the user_id
         // The service already exchanged the authorization code for tokens
-        userId = code
-        saveUserId(code)
+        markConnected(userId: code)
     }
 
     /// Handle OAuth callback from deep link
@@ -207,49 +196,55 @@ public class GarminProvider: WearableProvider {
         error: String?
     ) async throws -> String {
         if success, let userId = userId {
-            self.userId = userId
-            saveUserId(userId)
-
-            // Clear stored OAuth state
-            UserDefaults().removeObject(forKey: stateKey)
-            oauthState = nil
-
+            markConnected(userId: userId)
             return userId
         } else {
             throw SynheartWearError.apiError("Garmin OAuth failed: \(error ?? "Unknown error")")
         }
     }
 
-    /// Disconnect the user's Garmin account
+    /// Remove the whole Garmin connection, on every device.
     ///
-    /// Removes the connection and clears stored credentials.
-    /// For Garmin, this also calls Garmin's DELETE /user/registration API via the service.
-    /// This method will succeed even if the API call fails, ensuring local
-    /// state is always cleared.
-    ///
-    /// - Throws: SynheartWearError if disconnection fails (but local state is still cleared)
+    /// - Throws: `VendorDisconnectError` when the service refused, or
+    ///   SynheartWearError when it could not be reached. The user then stays
+    ///   connected, so a retry is possible.
     public func disconnect() async throws {
-        guard let userId = userId else {
-            // Already disconnected - not an error
-            return
-        }
+        _ = try await disconnect(scope: .all)
+    }
 
-        // Always clear local state first
+    /// Disconnect, and say how the service accepted it.
+    ///
+    /// - Parameters:
+    ///   - scope: The whole connection, or only this device
+    ///   - deviceId: This device's id. Needed for `.device` when authenticating
+    ///     with an API key; a signed request identifies the device.
+    /// - Throws: `VendorDisconnectError` when the service refused. The user then
+    ///   stays connected, because the connection may still exist.
+    public func disconnect(
+        scope: VendorDisconnectScope,
+        deviceId: String? = nil
+    ) async throws -> VendorDisconnectOutcome {
+        guard let userId else { return .alreadyDisconnected }
+        let outcome = try await cloud.disconnect(userId: userId, scope: scope, deviceId: deviceId)
         self.userId = nil
         clearUserId()
+        return outcome
+    }
 
-        // Then try to notify the server
-        do {
-            _ = try await api.disconnectGarmin(userId: userId, appId: appId)
-        } catch let error as NetworkError {
-            // Log but don't throw - local state is already cleared
-            let convertedError = convertNetworkError(error)
-            print("Warning: Failed to notify server of Garmin disconnection: \(convertedError.errorDescription ?? "Unknown error")")
-            // Don't throw - disconnection is complete locally
-        } catch {
-            print("Warning: Unexpected error during Garmin disconnect: \(error.localizedDescription)")
-            // Don't throw - disconnection is complete locally
-        }
+    /// The user's vendor connections, every vendor included. Empty when there
+    /// are none or nobody is connected. With a signed request, only the
+    /// connections this device completed.
+    public func listConnections() async throws -> [VendorConnection] {
+        guard let userId else { return [] }
+        return try await cloud.connections(userId: userId)
+    }
+
+    /// The devices bound to the user's Garmin connection. Nil when there is no
+    /// connection, or this device is not bound to it; the service answers both
+    /// the same way.
+    public func listDevices() async throws -> VendorConnectionDevices? {
+        guard let userId else { return nil }
+        return try await cloud.devices(userId: userId)
     }
 
     // MARK: - Data Fetching Methods
@@ -495,7 +490,7 @@ public class GarminProvider: WearableProvider {
         }
 
         do {
-            let response = try await api.requestGarminBackfill(
+            _ = try await api.requestGarminBackfill(
                 userId: userId,
                 summaryType: summaryType.rawValue,
                 appId: appId,
@@ -503,7 +498,7 @@ public class GarminProvider: WearableProvider {
                 end: endDate
             )
 
-            return response.status == "ok" || response.status == "accepted"
+            return true
         } catch let error as NetworkError {
             throw convertNetworkError(error)
         } catch let error as SynheartWearError {
@@ -560,9 +555,8 @@ public class GarminProvider: WearableProvider {
                 return [] // Empty response is valid, just return empty array
             }
 
-            let vendor = response.vendor ?? "garmin"
             let metrics = response.records.compactMap { record in
-                convertGarminRecordToMetrics(record, summaryType: summaryType, vendor: vendor, userId: response.userId)
+                convertGarminRecordToMetrics(record, summaryType: summaryType, vendor: "garmin", userId: userId)
             }
 
             // Validate converted metrics
@@ -1045,16 +1039,6 @@ public class GarminProvider: WearableProvider {
     }
 
     // MARK: - Utility Methods
-
-    /// Generate a random state parameter for OAuth flow
-    private func generateState() -> String {
-        return UUID().uuidString
-    }
-
-    /// Key for storing OAuth state in UserDefaults
-    private var stateKey: String {
-        return "synheart_garmin_oauth_state_\(appId)"
-    }
 
     /// Key for storing user ID in Keychain
     private var userIdKey: String {

@@ -31,13 +31,18 @@ public class FitbitProvider: WearableProvider {
         appId: String,
         baseUrl: URL? = nil,
         redirectUri: String = "synheart://oauth/callback",
-        projectId: String? = nil
+        projectId: String? = nil,
+        apiKey: String? = nil,
+        signRequest: WearRequestSigner? = nil
     ) {
         self.appId = appId
         self.baseUrl = baseUrl ?? URL(string: "https://api.synheart.ai/wear")!
         self.redirectUri = redirectUri
         self.projectId = projectId
-        self.api = WearServiceAPI(baseURL: self.baseUrl)
+        self.api = WearServiceAPI(
+            baseURL: self.baseUrl,
+            auth: WearRequestAuth(appId: appId, apiKey: apiKey, signRequest: signRequest)
+        )
         self.userId = loadUserId()
     }
 

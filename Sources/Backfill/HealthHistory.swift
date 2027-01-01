@@ -12,24 +12,44 @@
 
 import Foundation
 
-/// Per-night sleep summary keyed by local wake-day (the day the sleep
-/// session ended in the caller-supplied time zone).
-///
-/// - `totalAsleepMinutes` excludes AWAKE / IN-BED-WITHOUT-SLEEP stages
-///   when stage data is present. Falls back to session duration when
-///   stages are absent.
-/// - `deepMinutes` / `remMinutes` are nil when the source didn't classify
-///   stages (e.g. devices that only emit a sleep session without a
-///   stage breakdown).
+/// Summary of one night, keyed by local wake-day (the day it ended in the
+/// caller-supplied time zone). Sleep less than 90 minutes apart is one night;
+/// a day with more than one, such as a nap, keeps the longest.
 public struct SleepNightSummary: Equatable, Sendable {
+    /// The sleep stages added up, else the time recorded as asleep. Time
+    /// recorded only as awake or in bed never counts.
     public let totalAsleepMinutes: Double
+    /// Nil when the source recorded none, as are `remMinutes` and `lightMinutes`.
     public let deepMinutes: Double?
     public let remMinutes: Double?
+    public let lightMinutes: Double?
+    public let awakeMinutes: Double
+    /// Time from the start of the night to the first sleep; nil when the
+    /// source doesn't show one.
+    public let sleepLatencyMinutes: Double?
+    /// First sleep, or the start of the night when nothing in it says asleep.
+    public let sleepStart: Date?
+    /// End of the last sleep, or of the night.
+    public let sleepEnd: Date?
 
-    public init(totalAsleepMinutes: Double, deepMinutes: Double?, remMinutes: Double?) {
+    public init(
+        totalAsleepMinutes: Double,
+        deepMinutes: Double?,
+        remMinutes: Double?,
+        lightMinutes: Double? = nil,
+        awakeMinutes: Double = 0,
+        sleepLatencyMinutes: Double? = nil,
+        sleepStart: Date? = nil,
+        sleepEnd: Date? = nil
+    ) {
         self.totalAsleepMinutes = totalAsleepMinutes
         self.deepMinutes = deepMinutes
         self.remMinutes = remMinutes
+        self.lightMinutes = lightMinutes
+        self.awakeMinutes = awakeMinutes
+        self.sleepLatencyMinutes = sleepLatencyMinutes
+        self.sleepStart = sleepStart
+        self.sleepEnd = sleepEnd
     }
 }
 
@@ -67,16 +87,23 @@ public struct OvernightPhysiologySummary: Equatable, Sendable {
     }
 }
 
-/// One asleep span.
+/// One asleep span, and the end of the night it belongs to.
 struct SleepWindow: Equatable {
     let start: Date
     let end: Date
+    let nightEnd: Date
+
+    init(start: Date, end: Date, nightEnd: Date? = nil) {
+        self.start = start
+        self.end = end
+        self.nightEnd = nightEnd ?? end
+    }
 }
 
 /// Builds the per-day overnight summaries from raw samples.
 ///
 /// Heart rate and HRV (SDNN) are averaged over the samples inside each
-/// window and filed under the day the window ended in `timeZone`. Resting
+/// window and filed under the day its night ended in `timeZone`. Resting
 /// heart rate is the median of that local day's resting-HR samples; a day
 /// with one but no sleep still gets an entry.
 func summarizeOvernight(
@@ -91,7 +118,7 @@ func summarizeOvernight(
 
     var byDay: [Date: (hrSum: Double, hrN: Int, hrvSum: Double, hrvN: Int)] = [:]
     for window in windows {
-        let wakeDay = cal.startOfDay(for: window.end)
+        let wakeDay = cal.startOfDay(for: window.nightEnd)
         var acc = byDay[wakeDay] ?? (0.0, 0, 0.0, 0)
         for (t, bpm) in heartRate where t >= window.start && t < window.end {
             acc.hrSum += bpm; acc.hrN += 1

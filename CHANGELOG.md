@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-01
+
+### Added
+- **App key and request signing for the cloud.** `SynheartWearConfig` and the
+  providers take `apiKey`, `projectId` and `signRequest`. Requests carry the app
+  id and key, or the signer's headers instead. Before, they carried neither.
+- `WhoopProvider` and `GarminProvider`: `handleDeepLinkCallback(_:)` and
+  `markConnected` finish a sign-in from the redirect. `authorizationURL(userId:)`
+  returns the sign-in page for an app that shows it itself.
+- `disconnect(scope:deviceId:)` returns a `VendorDisconnectOutcome` and can unbind
+  only this device. `listConnections` and `listDevices` list the user's vendor
+  connections and the devices bound to them.
+- `SleepNightSummary` has `lightMinutes`, `awakeMinutes`, `sleepLatencyMinutes`,
+  `sleepStart` and `sleepEnd`.
+
+### Fixed
+- **WHOOP and Garmin sign-in works.** `connect()` called a route the service no
+  longer has. It now uses `auth/connect/{vendor}`.
+- **A failed WHOOP or Garmin disconnect no longer looks like success.** When the
+  service refuses, `disconnect()` throws a `VendorDisconnectError`,
+  and the user stays connected. Before, the failure was ignored and the connection stayed on the server.
+- A Garmin backfill uses the right route, and names its dates `start_time` and
+  `end_time` as the service expects.
+- WHOOP `hrv_rmssd` is in milliseconds, like every other source. It was divided
+  by 1000.
+- WHOOP `sleep_duration_hours` is the time asleep, not the time in bed.
+- **One night is one night.** `fetchSleepNights` split a night that crossed
+  midnight across two days and added naps to it. It now keeps nights whole and
+  reports the longest per wake day. Overlapping unstaged records count once,
+  and `fetchOvernightPhysiology` files the whole night under its wake day.
+
+### Changed
+- `WhoopProvider.connectWithCode` is deprecated and always throws: the service
+  exchanges the code itself. Pass the redirect to `handleDeepLinkCallback`.
+
 ## [0.4.5] - 2026-11-19
 
 ### Security

@@ -6,91 +6,40 @@ import Foundation
 /// with the Wear Service backend.
 internal struct WearServiceAPI {
     let networkClient: NetworkClient
-    
+
+    /// Project to read vendor data from
+    let projectId: String?
+
     /// Initialize with base URL
-    init(baseURL: URL) {
-        self.networkClient = NetworkClient(baseURL: baseURL)
+    init(baseURL: URL, auth: WearRequestAuth, projectId: String? = nil) {
+        self.networkClient = NetworkClient(baseURL: baseURL, auth: auth)
+        self.projectId = projectId
     }
 
     /// Test seam: build with a pre-configured NetworkClient. Used by
     /// integration tests that inject a MockURLProtocol-backed URLSession.
-    internal init(networkClient: NetworkClient) {
+    internal init(networkClient: NetworkClient, projectId: String? = nil) {
         self.networkClient = networkClient
+        self.projectId = projectId
+    }
+
+    /// The query every data read starts from
+    private func dataQuery(appId: String) -> [String: String] {
+        var query = ["app_id": appId]
+        if let projectId, !projectId.isEmpty { query["project_id"] = projectId }
+        return query
     }
     
-    // MARK: - OAuth Endpoints
-    
-    /// Get OAuth authorization URL
+    // MARK: - Connecting
+
+    /// Start connecting a vendor account.
     ///
-    /// - Parameters:
-    ///   - redirectUri: Deep link URI for OAuth callback
-    ///   - state: State parameter for CSRF protection
-    ///   - appId: Application ID
-    ///   - userId: Optional user ID (defaults to state if not provided)
-    /// - Returns: Authorization URL response
-    func getAuthorizationURL(
-        redirectUri: String,
-        state: String,
-        appId: String,
-        userId: String? = nil
-    ) async throws -> AuthorizationURLResponse {
-        var queryParams: [String: String] = [
-            "redirect_uri": redirectUri,
-            "state": state,
-            "app_id": appId
-        ]
-        
-        if let userId = userId {
-            queryParams["user_id"] = userId
-        }
-        
-        return try await networkClient.get(
-            path: "/v1/whoop/oauth/authorize",
-            queryParameters: queryParams
-        )
+    /// Returns the page to open in a browser. The service handles the vendor's
+    /// callback and then returns to the redirect URI.
+    func startConnect(vendor: String, request: ConnectRequest) async throws -> AuthorizationURLResponse {
+        try await networkClient.post(path: "/v1/auth/connect/\(vendor)", body: request)
     }
-    
-    /// Exchange authorization code for access token
-    ///
-    /// - Parameters:
-    ///   - code: Authorization code from OAuth callback
-    ///   - state: State parameter from OAuth callback
-    ///   - redirectUri: Redirect URI used in authorization
-    /// - Returns: OAuth callback response with user_id
-    func exchangeCode(
-        code: String,
-        state: String,
-        redirectUri: String
-    ) async throws -> OAuthCallbackResponse {
-        let body = OAuthCallbackRequest(
-            code: code,
-            state: state,
-            redirectUri: redirectUri
-        )
-        
-        return try await networkClient.post(
-            path: "/v1/whoop/oauth/callback",
-            body: body
-        )
-    }
-    
-    /// Disconnect user account
-    ///
-    /// - Parameters:
-    ///   - userId: User ID to disconnect
-    ///   - appId: Application ID
-    func disconnect(userId: String, appId: String) async throws -> DisconnectResponse {
-        let queryParams: [String: String] = [
-            "user_id": userId,
-            "app_id": appId
-        ]
-        
-        return try await networkClient.delete(
-            path: "/v1/whoop/oauth/disconnect",
-            queryParameters: queryParams
-        )
-    }
-    
+
     // MARK: - Data Endpoints
     
     /// Fetch recovery data
@@ -111,9 +60,7 @@ internal struct WearServiceAPI {
         limit: Int? = nil,
         cursor: String? = nil
     ) async throws -> DataResponse {
-        var queryParams: [String: String] = [
-            "app_id": appId
-        ]
+        var queryParams = dataQuery(appId: appId)
         
         if let start = start {
             let formatter = ISO8601DateFormatter()
@@ -157,9 +104,7 @@ internal struct WearServiceAPI {
         limit: Int? = nil,
         cursor: String? = nil
     ) async throws -> DataResponse {
-        var queryParams: [String: String] = [
-            "app_id": appId
-        ]
+        var queryParams = dataQuery(appId: appId)
         
         if let start = start {
             let formatter = ISO8601DateFormatter()
@@ -203,9 +148,7 @@ internal struct WearServiceAPI {
         limit: Int? = nil,
         cursor: String? = nil
     ) async throws -> DataResponse {
-        var queryParams: [String: String] = [
-            "app_id": appId
-        ]
+        var queryParams = dataQuery(appId: appId)
         
         if let start = start {
             let formatter = ISO8601DateFormatter()
@@ -249,9 +192,7 @@ internal struct WearServiceAPI {
         limit: Int? = nil,
         cursor: String? = nil
     ) async throws -> DataResponse {
-        var queryParams: [String: String] = [
-            "app_id": appId
-        ]
+        var queryParams = dataQuery(appId: appId)
 
         if let start = start {
             let formatter = ISO8601DateFormatter()
@@ -277,90 +218,6 @@ internal struct WearServiceAPI {
         )
     }
 
-    // MARK: - Garmin OAuth Endpoints
-
-    /// Get Garmin OAuth authorization URL
-    ///
-    /// The service handles PKCE code_verifier/challenge generation.
-    /// After user authorizes, Garmin redirects to service HTTPS URL,
-    /// then service redirects to app's deep link with success/error.
-    ///
-    /// - Parameters:
-    ///   - redirectUri: Deep link URI for OAuth callback
-    ///   - state: State parameter for CSRF protection
-    ///   - appId: Application ID
-    ///   - userId: Optional user ID (for re-authorization)
-    /// - Returns: Authorization URL response
-    func getGarminAuthorizationURL(
-        redirectUri: String,
-        state: String,
-        appId: String,
-        userId: String? = nil
-    ) async throws -> AuthorizationURLResponse {
-        var queryParams: [String: String] = [
-            "redirect_uri": redirectUri,
-            "state": state,
-            "app_id": appId
-        ]
-
-        if let userId = userId {
-            queryParams["user_id"] = userId
-        }
-
-        return try await networkClient.get(
-            path: "/v1/garmin/oauth/authorize",
-            queryParameters: queryParams
-        )
-    }
-
-    /// Exchange Garmin authorization code for access token
-    ///
-    /// Note: For Garmin, the service handles the intermediate redirect
-    /// and token exchange. This is called by the service internally,
-    /// but exposed for completeness.
-    ///
-    /// - Parameters:
-    ///   - code: Authorization code from Garmin callback
-    ///   - state: State parameter from callback
-    ///   - redirectUri: Redirect URI used in authorization
-    /// - Returns: OAuth callback response with user_id
-    func exchangeGarminCode(
-        code: String,
-        state: String,
-        redirectUri: String
-    ) async throws -> OAuthCallbackResponse {
-        let body = OAuthCallbackRequest(
-            code: code,
-            state: state,
-            redirectUri: redirectUri
-        )
-
-        return try await networkClient.post(
-            path: "/v1/garmin/oauth/callback",
-            body: body
-        )
-    }
-
-    /// Disconnect Garmin user account
-    ///
-    /// This also calls Garmin's DELETE /user/registration API
-    /// to deregister the user from receiving webhook data.
-    ///
-    /// - Parameters:
-    ///   - userId: User ID to disconnect
-    ///   - appId: Application ID
-    func disconnectGarmin(userId: String, appId: String) async throws -> DisconnectResponse {
-        let queryParams: [String: String] = [
-            "user_id": userId,
-            "app_id": appId
-        ]
-
-        return try await networkClient.delete(
-            path: "/v1/garmin/oauth/disconnect",
-            queryParameters: queryParams
-        )
-    }
-
     // MARK: - Garmin Data Endpoints
 
     /// Fetch Garmin data by summary type
@@ -379,9 +236,7 @@ internal struct WearServiceAPI {
         start: Date? = nil,
         end: Date? = nil
     ) async throws -> DataResponse {
-        var queryParams: [String: String] = [
-            "app_id": appId
-        ]
+        var queryParams = dataQuery(appId: appId)
 
         if let start = start {
             let formatter = ISO8601DateFormatter()
@@ -427,7 +282,7 @@ internal struct WearServiceAPI {
         )
 
         return try await networkClient.post(
-            path: "/v1/garmin/data/\(userId)/backfill/\(summaryType)",
+            path: "/v1/garmin/backfill/\(userId)/\(summaryType)",
             body: body
         )
     }
@@ -524,15 +379,15 @@ internal struct WearServiceAPI {
 
 // MARK: - Request Models
 
-/// OAuth callback request
-internal struct OAuthCallbackRequest: Codable {
-    let code: String
-    let state: String
-    let redirectUri: String
-    
+/// Starts connecting a vendor account
+internal struct ConnectRequest: Encodable {
+    let appId: String
+    let userId: String?
+    let redirectUri: String?
+
     enum CodingKeys: String, CodingKey {
-        case code
-        case state
+        case appId = "app_id"
+        case userId = "user_id"
         case redirectUri = "redirect_uri"
     }
 }
@@ -548,77 +403,23 @@ internal struct AuthorizationURLResponse: Codable {
     }
 }
 
-/// OAuth callback response
-internal struct OAuthCallbackResponse: Codable {
-    let status: String
-    let userId: String
-    
-    enum CodingKeys: String, CodingKey {
-        case status
-        case userId = "user_id"
-    }
-}
-
 /// Disconnect response
 internal struct DisconnectResponse: Codable {
     let status: String
 }
 
 /// Generic data response from Wear Service
-internal struct DataResponse: Codable {
-    let vendor: String?
-    let appId: String
-    let userId: String
+internal struct DataResponse: Decodable {
     let records: [DataRecord]
-    let cursor: String?
-    let organizationId: String?  // Optional field that may be present in some responses
-    
-    enum CodingKeys: String, CodingKey {
-        case vendor
-        case appId = "app_id"
-        case userId = "user_id"
-        case records
-        case cursor
-        case organizationId = "organization_id"
+
+    private enum CodingKeys: String, CodingKey {
+        case records, data, items
     }
-    
+
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        
-        // Decode required fields
-        appId = try container.decode(String.self, forKey: .appId)
-        userId = try container.decode(String.self, forKey: .userId)
-        
-        // Decode records - standard field name is "records"
-        // Try standard "records" first
-        do {
-            records = try container.decode([DataRecord].self, forKey: .records)
-        } catch {
-            // If "records" fails, provide a detailed error message
-            let availableKeys = container.allKeys.map { $0.stringValue }.joined(separator: ", ")
-            throw DecodingError.keyNotFound(
-                CodingKeys.records,
-                DecodingError.Context(
-                    codingPath: decoder.codingPath,
-                    debugDescription: "Failed to decode 'records' field. Available keys: \(availableKeys). Error: \(error.localizedDescription)"
-                )
-            )
-        }
-        
-        // Decode optional fields
-        vendor = try container.decodeIfPresent(String.self, forKey: .vendor)
-        cursor = try container.decodeIfPresent(String.self, forKey: .cursor)
-        organizationId = try container.decodeIfPresent(String.self, forKey: .organizationId)
-    }
-    
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encodeIfPresent(vendor, forKey: .vendor)
-        try container.encode(appId, forKey: .appId)
-        try container.encode(userId, forKey: .userId)
-        try container.encode(records, forKey: .records)
-        try container.encodeIfPresent(cursor, forKey: .cursor)
-        try container.encodeIfPresent(organizationId, forKey: .organizationId)
+        let key = [CodingKeys.records, .data, .items].first { container.contains($0) } ?? .records
+        records = try container.decode([DataRecord].self, forKey: key)
     }
 }
 
@@ -651,8 +452,8 @@ internal struct GarminBackfillRequest: Codable {
 
     enum CodingKeys: String, CodingKey {
         case appId = "app_id"
-        case start
-        case end
+        case start = "start_time"
+        case end = "end_time"
     }
 }
 
