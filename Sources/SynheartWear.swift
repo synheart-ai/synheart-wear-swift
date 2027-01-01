@@ -92,7 +92,10 @@ public class SynheartWear {
                 self.whoopProvider = WhoopProvider(
                     appId: appId,
                     baseUrl: baseUrl,
-                    redirectUri: redirectUri
+                    redirectUri: redirectUri,
+                    apiKey: config.apiKey,
+                    projectId: config.projectId,
+                    signRequest: config.signRequest
                 )
             }
 
@@ -100,7 +103,10 @@ public class SynheartWear {
                 self.garminProvider = GarminProvider(
                     appId: appId,
                     baseUrl: baseUrl,
-                    redirectUri: redirectUri
+                    redirectUri: redirectUri,
+                    apiKey: config.apiKey,
+                    projectId: config.projectId,
+                    signRequest: config.signRequest
                 )
             }
 
@@ -108,7 +114,10 @@ public class SynheartWear {
                 self.fitbitProvider = FitbitProvider(
                     appId: appId,
                     baseUrl: baseUrl,
-                    redirectUri: redirectUri
+                    redirectUri: redirectUri,
+                    projectId: config.projectId,
+                    apiKey: config.apiKey,
+                    signRequest: config.signRequest
                 )
             }
 
@@ -116,7 +125,10 @@ public class SynheartWear {
                 self.ouraProvider = OuraProvider(
                     appId: appId,
                     baseUrl: baseUrl,
-                    redirectUri: redirectUri
+                    redirectUri: redirectUri,
+                    projectId: config.projectId,
+                    apiKey: config.apiKey,
+                    signRequest: config.signRequest
                 )
             }
         }

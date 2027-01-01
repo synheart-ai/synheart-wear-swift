@@ -152,23 +152,6 @@ final class GarminProviderTests: XCTestCase {
 
     // MARK: - OAuth Flow Tests
 
-    func testConnectWithCodeWithoutOAuthFlow() async {
-        // Test that connectWithCode() throws .notConnected if OAuth flow wasn't initiated
-        do {
-            try await provider.connectWithCode(
-                code: "test-user-id",
-                state: "test-state",
-                redirectUri: testRedirectUri
-            )
-            XCTFail("Should throw notConnected when OAuth flow not initiated")
-        } catch SynheartWearError.notConnected {
-            // Expected
-            XCTAssertTrue(true)
-        } catch {
-            XCTFail("Unexpected error: \(error)")
-        }
-    }
-
     func testHandleDeepLinkCallbackFailure() async {
         do {
             _ = try await provider.handleDeepLinkCallback(
@@ -182,30 +165,5 @@ final class GarminProviderTests: XCTestCase {
         } catch {
             XCTFail("Unexpected error: \(error)")
         }
-    }
-
-    // MARK: - Integration Tests (Require Mock Server)
-
-    func testFullOAuthFlow() async throws {
-        // This requires a mock Wear Service or real service
-        // Steps:
-        // 1. Call connect() - get authorization URL
-        // 2. Simulate user approval (mock the Garmin intermediate redirect)
-        // 3. Call handleDeepLinkCallback() with user_id
-        // 4. Verify isConnected() returns true
-        // 5. Verify getUserId() returns user_id
-
-        XCTAssertTrue(true, "Requires integration testing with mock server")
-    }
-
-    func testFetchDailiesWithData() async throws {
-        // This requires a mock Wear Service that returns test data
-        // Steps:
-        // 1. Set up provider as connected (mock user_id)
-        // 2. Mock API response with dailies data
-        // 3. Call fetchDailies()
-        // 4. Verify returned WearMetrics contain steps, calories, hr
-
-        XCTAssertTrue(true, "Requires integration testing with mock server")
     }
 }

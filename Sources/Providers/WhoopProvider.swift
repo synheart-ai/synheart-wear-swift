@@ -1,9 +1,4 @@
 import Foundation
-#if canImport(UIKit)
-import UIKit
-#elseif canImport(AppKit)
-import AppKit
-#endif
 
 /// WHOOP wearable device provider
 ///
@@ -29,12 +24,12 @@ public class WhoopProvider: WearableProvider {
     
     /// API client for making requests to Wear Service
     private let api: WearServiceAPI
+
+    /// Connecting, disconnecting and listing
+    private let cloud: VendorCloud
     
     /// Keychain service name for storing user ID
     private let keychainService: String
-    
-    /// State parameter for OAuth flow (CSRF protection)
-    private var oauthState: String?
     
     // MARK: - Initialization
     
@@ -44,15 +39,26 @@ public class WhoopProvider: WearableProvider {
     ///   - appId: Application ID for the Wear Service
     ///   - baseUrl: Base URL for the Wear Service API (default: production URL)
     ///   - redirectUri: Deep link URI for OAuth callback (default: "synheart://oauth/callback")
+    ///   - apiKey: App key, sent with every request unless `signRequest` is set
+    ///   - projectId: Project to read vendor data from
+    ///   - signRequest: Signs each request instead of sending the app id and key
     public init(
         appId: String,
         baseUrl: URL? = nil,
-        redirectUri: String = "synheart://oauth/callback"
+        redirectUri: String = "synheart://oauth/callback",
+        apiKey: String? = nil,
+        projectId: String? = nil,
+        signRequest: WearRequestSigner? = nil
     ) {
         self.appId = appId
         self.baseUrl = baseUrl ?? URL(string: "https://api.synheart.ai/wear")!
         self.redirectUri = redirectUri
-        self.api = WearServiceAPI(baseURL: self.baseUrl)
+        self.api = WearServiceAPI(
+            baseURL: self.baseUrl,
+            auth: WearRequestAuth(appId: appId, apiKey: apiKey, signRequest: signRequest),
+            projectId: projectId
+        )
+        self.cloud = VendorCloud(vendor: "whoop", api: api, appId: appId, redirectUri: redirectUri)
         self.keychainService = "ai.synheart.wear.whoop"
 
         // Try to load existing user ID from keychain
@@ -74,6 +80,7 @@ public class WhoopProvider: WearableProvider {
         self.baseUrl = baseUrl ?? URL(string: "https://api.synheart.ai/wear")!
         self.redirectUri = redirectUri
         self.api = api
+        self.cloud = VendorCloud(vendor: "whoop", api: api, appId: appId, redirectUri: redirectUri)
         self.keychainService = "ai.synheart.wear.whoop"
 
         self.userId = loadUserId()
@@ -99,141 +106,104 @@ public class WhoopProvider: WearableProvider {
         return userId
     }
     
-    /// Connect the user's account (initiates OAuth flow)
+    /// Start connecting the user's WHOOP account, in the browser.
     ///
-    /// This method will:
-    /// 1. Generate a state parameter for CSRF protection
-    /// 2. Get authorization URL from Wear Service
-    /// 3. Open browser for user to authorize
+    /// The wear service finishes the sign-in and returns to the redirect URI;
+    /// pass that deep link to `handleDeepLinkCallback(_:)`.
     ///
-    /// Note: The actual OAuth callback must be handled by the app via deep link,
-    /// and then `connectWithCode()` should be called.
-    ///
-    /// - Throws: SynheartWearError if connection fails
+    /// - Throws: SynheartWearError if the sign-in can't be started
     public func connect() async throws {
-        // Generate state parameter for CSRF protection
-        let state = generateState()
-        oauthState = state
-        
-        // Store state temporarily (will be validated in connectWithCode)
-        UserDefaults().set(state, forKey: stateKey)
-        
-        do {
-            // Get authorization URL from Wear Service
-            let response = try await api.getAuthorizationURL(
-                redirectUri: redirectUri,
-                state: state,
-                appId: appId
-            )
-            
-            // Open authorization URL in browser
-            let url = try vendorAuthorizationURL(response.authorizationUrl)
-            
-            #if os(iOS)
-            await MainActor.run {
-                if UIApplication.shared.canOpenURL(url) {
-                    UIApplication.shared.open(url)
-                }
-            }
-            #elseif canImport(AppKit)
-            // macOS: Use NSWorkspace
-            NSWorkspace.shared.open(url)
-            #else
-            // Fallback for other platforms (watchOS, etc.)
-            throw SynheartWearError.apiError("Cannot open URL on this platform")
-            #endif
-            
-        } catch let error as NetworkError {
-            throw convertNetworkError(error)
-        } catch {
-            throw SynheartWearError.apiError(error.localizedDescription)
-        }
+        try await connect(userId: userId)
     }
-    
-    /// Complete the OAuth connection with authorization code
+
+    /// Start connecting, naming your own id for the user.
     ///
-    /// This method should be called when the app receives the OAuth callback
-    /// via deep link with the authorization code.
+    /// - Parameter userId: Your app's id for the user, or nil to let the
+    ///   service choose
+    public func connect(userId: String?) async throws {
+        try await VendorCloud.open(authorizationURL(userId: userId))
+    }
+
+    /// The sign-in page, for an app that shows it itself, for example in an
+    /// `ASWebAuthenticationSession`.
+    public func authorizationURL(userId: String? = nil) async throws -> URL {
+        try await cloud.authorizationURL(userId: userId)
+    }
+
+    /// Mark `userId` as connected, for an app that reads the redirect itself
+    /// instead of passing it to `handleDeepLinkCallback(_:)`.
+    public func markConnected(userId: String) {
+        self.userId = userId
+        saveUserId(userId)
+    }
+
+    /// Read the redirect that ends the sign-in.
     ///
-    /// **Important**: Your app must handle deep links. See README for setup instructions.
+    /// - Parameter url: The deep link your app was opened with
+    /// - Returns: The connected user id, or nil when `url` is not such a redirect
+    /// - Throws: SynheartWearError if the sign-in failed
+    @discardableResult
+    public func handleDeepLinkCallback(_ url: URL) throws -> String? {
+        guard let connected = try cloud.connectedUserId(from: url) else { return nil }
+        markConnected(userId: connected)
+        return connected
+    }
+
+    /// Not supported any more: the wear service exchanges the code itself and
+    /// returns to the app with the user id.
+    ///
+    /// - Throws: Always
+    @available(*, deprecated, message: "Pass the redirect to handleDeepLinkCallback(_:) instead.")
+    public func connectWithCode(code: String, state: String, redirectUri: String) async throws {
+        throw SynheartWearError.apiError(
+            "WHOOP sign-in no longer returns a code. Pass the redirect to handleDeepLinkCallback(_:)."
+        )
+    }
+
+    /// Remove the whole WHOOP connection, on every device.
+    ///
+    /// - Throws: `VendorDisconnectError` when the service refused, or
+    ///   SynheartWearError when it could not be reached. The user then stays
+    ///   connected, so a retry is possible.
+    public func disconnect() async throws {
+        _ = try await disconnect(scope: .all)
+    }
+
+    /// Disconnect, and say how the service accepted it.
     ///
     /// - Parameters:
-    ///   - code: Authorization code from OAuth callback
-    ///   - state: State parameter from OAuth callback (for CSRF protection)
-    ///   - redirectUri: The redirect URI that was used in the authorization request
-    /// - Throws: SynheartWearError if connection fails
-    ///   - `.authenticationFailed` if state validation fails
-    ///   - `.notConnected` if no OAuth flow was initiated
-    ///   - Network errors if API call fails
-    public func connectWithCode(code: String, state: String, redirectUri: String) async throws {
-        // Validate that an OAuth flow was initiated
-        guard UserDefaults().string(forKey: stateKey) != nil else {
-            throw SynheartWearError.notConnected
-        }
-        
-        // Validate state parameter (CSRF protection)
-        guard let storedState = UserDefaults().string(forKey: stateKey),
-              storedState == state else {
-            // Clear invalid state
-            UserDefaults().removeObject(forKey: stateKey)
-            throw SynheartWearError.authenticationFailed
-        }
-        
-        // Clear stored state
-        UserDefaults().removeObject(forKey: stateKey)
-        oauthState = nil
-        
-        do {
-            // Exchange code for access token
-            let response = try await api.exchangeCode(
-                code: code,
-                state: state,
-                redirectUri: redirectUri
-            )
-            
-            // Store user ID securely
-            userId = response.userId
-            saveUserId(response.userId)
-            
-        } catch let error as NetworkError {
-            throw convertNetworkError(error)
-        } catch {
-            throw SynheartWearError.apiError(error.localizedDescription)
-        }
-    }
-    
-    /// Disconnect the user's account
-    ///
-    /// Removes the connection and clears stored credentials.
-    /// This method will succeed even if the API call fails, ensuring local
-    /// state is always cleared.
-    ///
-    /// - Throws: SynheartWearError if disconnection fails (but local state is still cleared)
-    public func disconnect() async throws {
-        guard let userId = userId else {
-            // Already disconnected - not an error
-            return
-        }
-        
-        // Always clear local state first
+    ///   - scope: The whole connection, or only this device
+    ///   - deviceId: This device's id. Needed for `.device` when authenticating
+    ///     with an API key; a signed request identifies the device.
+    /// - Throws: `VendorDisconnectError` when the service refused. The user then
+    ///   stays connected, because the connection may still exist.
+    public func disconnect(
+        scope: VendorDisconnectScope,
+        deviceId: String? = nil
+    ) async throws -> VendorDisconnectOutcome {
+        guard let userId else { return .alreadyDisconnected }
+        let outcome = try await cloud.disconnect(userId: userId, scope: scope, deviceId: deviceId)
         self.userId = nil
         clearUserId()
-        
-        // Then try to notify the server
-        do {
-            _ = try await api.disconnect(userId: userId, appId: appId)
-        } catch let error as NetworkError {
-            // Log but don't throw - local state is already cleared
-            // This handles cases where user is offline or account already disconnected
-            let convertedError = convertNetworkError(error)
-            print("Warning: Failed to notify server of disconnection: \(convertedError.errorDescription ?? "Unknown error")")
-            // Don't throw - disconnection is complete locally
-        } catch {
-            print("Warning: Unexpected error during disconnect: \(error.localizedDescription)")
-            // Don't throw - disconnection is complete locally
-        }
+        return outcome
     }
-    
+
+    /// The user's vendor connections, every vendor included. Empty when there
+    /// are none or nobody is connected. With a signed request, only the
+    /// connections this device completed.
+    public func listConnections() async throws -> [VendorConnection] {
+        guard let userId else { return [] }
+        return try await cloud.connections(userId: userId)
+    }
+
+    /// The devices bound to the user's WHOOP connection. Nil when there is no
+    /// connection, or this device is not bound to it; the service answers both
+    /// the same way.
+    public func listDevices() async throws -> VendorConnectionDevices? {
+        guard let userId else { return nil }
+        return try await cloud.devices(userId: userId)
+    }
+
     // MARK: - Data Fetching Methods
     
     /// Fetch recovery data from WHOOP
@@ -277,7 +247,7 @@ public class WhoopProvider: WearableProvider {
                 return [] // Empty response is valid, just return empty array
             }
             
-            let metrics = convertDataResponseToMetrics(response, dataType: "recovery")
+            let metrics = convertDataResponseToMetrics(response, dataType: "recovery", userId: userId)
             
             // Validate converted metrics
             let validMetrics = metrics.filter { metric in
@@ -329,7 +299,7 @@ public class WhoopProvider: WearableProvider {
                 return [] // Empty response is valid
             }
             
-            let metrics = convertDataResponseToMetrics(response, dataType: "sleep")
+            let metrics = convertDataResponseToMetrics(response, dataType: "sleep", userId: userId)
             
             // Validate converted metrics
             let validMetrics = metrics.filter { metric in
@@ -380,7 +350,7 @@ public class WhoopProvider: WearableProvider {
                 return [] // Empty response is valid
             }
             
-            let metrics = convertDataResponseToMetrics(response, dataType: "workout")
+            let metrics = convertDataResponseToMetrics(response, dataType: "workout", userId: userId)
             
             // Validate converted metrics
             let validMetrics = metrics.filter { metric in
@@ -431,7 +401,7 @@ public class WhoopProvider: WearableProvider {
                 return []
             }
             
-            let metrics = convertDataResponseToMetrics(response, dataType: "cycle")
+            let metrics = convertDataResponseToMetrics(response, dataType: "cycle", userId: userId)
             
             // Validate converted metrics - filter out any invalid ones
             let validMetrics = metrics.filter { metric in
@@ -466,12 +436,11 @@ public class WhoopProvider: WearableProvider {
     /// - Parameters:
     ///   - response: DataResponse from Wear Service API
     ///   - dataType: Type of data (recovery, sleep, workout, cycle)
+    ///   - userId: User ID
     /// - Returns: Array of WearMetrics
-    private func convertDataResponseToMetrics(_ response: DataResponse, dataType: String) -> [WearMetrics] {
-        // Use vendor from response or fallback to "whoop"
-        let vendor = response.vendor ?? "whoop"
-        return response.records.compactMap { record in
-            convertDataRecordToMetrics(record, dataType: dataType, vendor: vendor, userId: response.userId)
+    private func convertDataResponseToMetrics(_ response: DataResponse, dataType: String, userId: String) -> [WearMetrics] {
+        response.records.compactMap { record in
+            convertDataRecordToMetrics(record, dataType: dataType, vendor: "whoop", userId: userId)
         }
     }
     
@@ -615,9 +584,9 @@ public class WhoopProvider: WearableProvider {
             metrics["recovery_score"] = score
         }
         
-        // HRV metrics - from score.hrv_rmssd_milli (in milliseconds, convert to seconds)
+        // HRV metrics - from score.hrv_rmssd_milli (already in milliseconds)
         if let hrvMilli = extractDouble(from: scoreData, keys: ["hrv_rmssd_milli", "hrv_rmssd", "hrvRmssd", "rmssd"]) {
-            metrics["hrv_rmssd"] = hrvMilli / 1000.0  // Convert milliseconds to seconds
+            metrics["hrv_rmssd"] = hrvMilli
         }
         if let sdnn = extractDouble(from: scoreData, keys: ["hrv_sdnn", "hrvSdnn", "sdnn"]) {
             metrics["hrv_sdnn"] = sdnn
@@ -665,7 +634,7 @@ public class WhoopProvider: WearableProvider {
             scoreData = scoreObj.mapValues { AnyCodable($0) }
         }
         
-        // Sleep duration - calculate from start/end or use stage_summary.total_in_bed_time_milli
+        // Sleep duration - from start/end, replaced below by the stages when there are any
         if let startStr = extractString(from: data, keys: ["start"]),
            let endStr = extractString(from: data, keys: ["end"]),
            let start = parseDate(from: startStr),
@@ -714,9 +683,11 @@ public class WhoopProvider: WearableProvider {
                 metrics["light_duration_minutes"] = lightMilli / 60000.0
             }
             
-            // Total in bed time
-            if let inBedMilli = extractDouble(from: stageData, keys: ["total_in_bed_time_milli"]) {
-                metrics["sleep_duration_hours"] = inBedMilli / 3600000.0  // Convert milliseconds to hours
+            // Time asleep: the stages, never the time in bed
+            let stages = ["rem_duration_minutes", "deep_duration_minutes", "light_duration_minutes"]
+                .compactMap { metrics[$0] }
+            if !stages.isEmpty {
+                metrics["sleep_duration_hours"] = stages.reduce(0, +) / 60.0
             }
             
             // Awake time
@@ -963,16 +934,6 @@ public class WhoopProvider: WearableProvider {
         }
         
         return nil
-    }
-    
-    /// Generate a random state parameter for OAuth flow
-    private func generateState() -> String {
-        return UUID().uuidString
-    }
-    
-    /// Key for storing OAuth state in UserDefaults
-    private var stateKey: String {
-        return "synheart_whoop_oauth_state_\(appId)"
     }
     
     /// Key for storing user ID in Keychain

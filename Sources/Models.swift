@@ -199,6 +199,12 @@ public struct SynheartWearConfig {
     public let baseUrl: URL?
     public let appId: String?
     public let redirectUri: String?
+    /// App key, sent with every cloud request unless `signRequest` is set
+    public let apiKey: String?
+    /// Project to read vendor data from
+    public let projectId: String?
+    /// Signs each cloud request instead of sending the app id and key
+    public let signRequest: WearRequestSigner?
 
     public init(
         enabledAdapters: Set<DeviceAdapter> = [.platformHealth],
@@ -209,7 +215,10 @@ public struct SynheartWearConfig {
         maxCacheAge: TimeInterval = 30 * 24 * 60 * 60, // 30 days
         baseUrl: URL? = nil,
         appId: String? = nil,
-        redirectUri: String? = nil
+        redirectUri: String? = nil,
+        apiKey: String? = nil,
+        projectId: String? = nil,
+        signRequest: WearRequestSigner? = nil
     ) {
         self.enabledAdapters = enabledAdapters
         self.enableLocalCaching = enableLocalCaching
@@ -220,5 +229,8 @@ public struct SynheartWearConfig {
         self.baseUrl = baseUrl
         self.appId = appId
         self.redirectUri = redirectUri
+        self.apiKey = apiKey
+        self.projectId = projectId
+        self.signRequest = signRequest
     }
 }

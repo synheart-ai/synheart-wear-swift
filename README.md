@@ -32,7 +32,7 @@ Add to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/synheart-ai/synheart-wear-swift.git", from: "0.4.5")
+    .package(url: "https://github.com/synheart-ai/synheart-wear-swift.git", from: "0.5.0")
 ]
 ```
 
@@ -429,7 +429,7 @@ The SDK automatically extracts metrics from WHOOP API responses, which use a nes
 | SDK Metric Name | WHOOP API Field | Unit Conversion | Description |
 |----------------|-----------------|-----------------|-------------|
 | `recovery_score` | `score.recovery_score` | None | Recovery score (0-100) |
-| `hrv_rmssd` | `score.hrv_rmssd_milli` | milliseconds → seconds | HRV RMSSD value |
+| `hrv_rmssd` | `score.hrv_rmssd_milli` | None | HRV RMSSD (ms) |
 | `rhr` | `score.resting_heart_rate` | None | Resting heart rate (bpm) |
 | `hr` | `score.resting_heart_rate` | None | Heart rate (same as RHR) |
 | `skin_temperature` | `score.skin_temp_celsius` | None | Skin temperature (°C) |
@@ -440,7 +440,7 @@ The SDK automatically extracts metrics from WHOOP API responses, which use a nes
 let recovery = try await whoopProvider.fetchRecovery()
 for record in recovery {
     print("Recovery Score: \(record.metrics["recovery_score"] ?? 0)")
-    print("HRV RMSSD: \(record.metrics["hrv_rmssd"] ?? 0) seconds")
+    print("HRV RMSSD: \(record.metrics["hrv_rmssd"] ?? 0) ms")
     print("RHR: \(record.metrics["rhr"] ?? 0) bpm")
 }
 ```
@@ -449,7 +449,7 @@ for record in recovery {
 
 | SDK Metric Name | WHOOP API Field | Unit Conversion | Description |
 |----------------|-----------------|-----------------|-------------|
-| `sleep_duration_hours` | Calculated from `start`/`end` or `score.stage_summary.total_in_bed_time_milli` | milliseconds → hours | Total sleep duration |
+| `sleep_duration_hours` | Sum of the REM, deep and light times in `score.stage_summary`, else `start` to `end` | milliseconds → hours | Time asleep |
 | `sleep_efficiency` | `score.sleep_efficiency_percentage` | None | Sleep efficiency (%) |
 | `sleep_performance` | `score.sleep_performance_percentage` | None | Sleep performance (%) |
 | `sleep_consistency` | `score.sleep_consistency_percentage` | None | Sleep consistency (%) |
@@ -556,19 +556,11 @@ struct MyApp: App {
     
     func handleDeepLink(_ url: URL) {
         if url.scheme == "synheart" && url.host == "oauth" && url.path == "/callback" {
-            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            let code = components?.queryItems?.first(where: { $0.name == "code" })?.value
-            let state = components?.queryItems?.first(where: { $0.name == "state" })?.value
-            
-            if let code = code, let state = state {
-                // Pass to your provider instance
-                Task {
-                    try? await whoopProvider.connectWithCode(
-                        code: code,
-                        state: state,
-                        redirectUri: url.absoluteString
-                    )
-                }
+            do {
+                // Nil when the link is not the end of a sign-in
+                try whoopProvider.handleDeepLinkCallback(url)
+            } catch {
+                print("Sign-in failed: \(error)")
             }
         }
     }
@@ -581,24 +573,18 @@ struct MyApp: App {
 // In your AppDelegate or SceneDelegate
 func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey : Any] = [:]) -> Bool {
     if url.scheme == "synheart" && url.host == "oauth" && url.path == "/callback" {
-        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let code = components?.queryItems?.first(where: { $0.name == "code" })?.value
-        let state = components?.queryItems?.first(where: { $0.name == "state" })?.value
-        
-        if let code = code, let state = state {
-            Task {
-                try? await whoopProvider.connectWithCode(
-                    code: code,
-                    state: state,
-                    redirectUri: url.absoluteString
-                )
-            }
+        do {
+            try whoopProvider.handleDeepLinkCallback(url)
+        } catch {
+            print("Sign-in failed: \(error)")
         }
         return true
     }
     return false
 }
 ```
+
+`GarminProvider` has the same method. The cloud exchanges the vendor's code itself, so the app never sees one.
 
 #### 3. Connect to WHOOP
 
@@ -609,9 +595,10 @@ import SynheartWear
 // Configure SDK with WHOOP support
 let config = SynheartWearConfig(
     enabledAdapters: [.whoop],
-    appId: "your-app-id",
     baseUrl: URL(string: "https://api.synheart.ai/wear")!,
-    redirectUri: "synheart://oauth/callback"
+    appId: "your-app-id",
+    redirectUri: "synheart://oauth/callback",
+    apiKey: "your-app-key" // Or signRequest, to sign each request
 )
 
 let synheartWear = SynheartWear(config: config)
@@ -628,7 +615,8 @@ import SynheartWear
 let whoopProvider = WhoopProvider(
     appId: "your-app-id",
     baseUrl: URL(string: "https://api.synheart.ai/wear")!,
-    redirectUri: "synheart://oauth/callback"
+    redirectUri: "synheart://oauth/callback",
+    apiKey: "your-app-key"
 )
 
 // Start OAuth flow
@@ -636,7 +624,7 @@ Task {
     do {
         try await whoopProvider.connect()
         // Browser will open for user authorization
-        // After user approves, deep link will be handled automatically
+        // After the user approves, pass the deep link to handleDeepLinkCallback(_:)
     } catch {
         print("Connection failed: \(error)")
     }
@@ -729,12 +717,23 @@ do {
 }
 ```
 
-**Graceful Disconnection**: The `disconnect()` method always clears local state, even if the server call fails (e.g., offline):
+**Disconnecting**: `disconnect()` throws when the service refuses or can't be reached, and the user stays connected, because the connection may still exist on the server:
 
 ```swift
-// Disconnect always succeeds locally, even if offline
-try await whoopProvider.disconnect()
-// Local state is cleared, connection is removed
+do {
+    try await whoopProvider.disconnect()
+} catch {
+    // Not disconnected. Offer a retry.
+}
+```
+
+`disconnect(scope:deviceId:)` returns how the service accepted it, and with `.device` unbinds only this device.
+
+**Connections and devices**:
+
+```swift
+let connections = try await whoopProvider.listConnections()   // every vendor, with its status
+let devices = try await whoopProvider.listDevices()?.devices  // nil without a WHOOP connection
 ```
 
 ### Custom Redirect URI
@@ -852,11 +851,14 @@ This project is licensed under the Apache 2.0 License - see the [LICENSE](LICENS
   - Check that redirect URI is registered with WHOOP developer portal
   - Verify app is installed and URL scheme is unique
 
-**Problem**: "Authentication failed" error during `connectWithCode()`
+**Problem**: `handleDeepLinkCallback(_:)` throws after signing in
 - **Solution**:
-  - State parameter mismatch - ensure you're using the same state from `connect()`
-  - OAuth flow may have expired - restart the flow by calling `connect()` again
-  - Check that code hasn't expired (OAuth codes expire quickly)
+  - The error carries the reason from the redirect, for example that the user declined
+  - Start the sign-in again by calling `connect()`
+
+**Problem**: `connect()` throws `.tokenExpired`
+- **Solution**:
+  - The service refused the app - check `appId` and `apiKey`, or your `signRequest`
 
 **Problem**: Browser doesn't open when calling `connect()`
 - **Solution**:
