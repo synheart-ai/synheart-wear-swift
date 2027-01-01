@@ -51,6 +51,27 @@ public final class HealthKitHistoryReader: HealthHistoryReader, @unchecked Senda
         return nil
     }()
 
+    private static let asleepCoreRaw: Int? = {
+        if #available(iOS 16.0, watchOS 9.0, macOS 13.0, *) {
+            return HKCategoryValueSleepAnalysis.asleepCore.rawValue
+        }
+        return nil
+    }()
+
+    private static func segment(_ sample: HKCategorySample) -> SleepSegment {
+        let kind: SleepKind
+        switch sample.value {
+        case HKCategoryValueSleepAnalysis.awake.rawValue: kind = .awake
+        case HKCategoryValueSleepAnalysis.inBed.rawValue: kind = .inBed
+        case let value where value == asleepDeepRaw: kind = .deep
+        case let value where value == asleepREMRaw: kind = .rem
+        case let value where value == asleepCoreRaw: kind = .light
+        // asleepUnspecified, and `.asleep` of iOS 15 and earlier
+        default: kind = .asleep
+        }
+        return SleepSegment(kind: kind, start: sample.startDate, end: sample.endDate)
+    }
+
     public func fetchSleepNights(
         start: Date,
         end: Date,
@@ -65,41 +86,7 @@ public final class HealthKitHistoryReader: HealthHistoryReader, @unchecked Senda
             start: start,
             end: end
         )
-        if samples.isEmpty { return [:] }
-
-        var byDay: [Date: (asleep: Double, deep: Double?, rem: Double?)] = [:]
-        for sample in samples {
-            let mins = sample.endDate.timeIntervalSince(sample.startDate) / 60.0
-            let wakeDay = startOfDay(for: sample.endDate, in: timeZone)
-
-            var bucket = byDay[wakeDay] ?? (asleep: 0.0, deep: nil, rem: nil)
-            switch sample.value {
-            // Awake / in-bed-without-sleep buckets do not count toward asleep.
-            case HKCategoryValueSleepAnalysis.awake.rawValue,
-                 HKCategoryValueSleepAnalysis.inBed.rawValue:
-                break
-            case let v where v == Self.asleepDeepRaw:
-                bucket.asleep += mins
-                bucket.deep = (bucket.deep ?? 0.0) + mins
-            case let v where v == Self.asleepREMRaw:
-                bucket.asleep += mins
-                bucket.rem = (bucket.rem ?? 0.0) + mins
-            default:
-                // asleepCore, asleepUnspecified, plus legacy `.asleep` (iOS 15
-                // and earlier) all count toward asleep without contributing
-                // to a stage bucket.
-                bucket.asleep += mins
-            }
-            byDay[wakeDay] = bucket
-        }
-
-        return byDay.mapValues { b in
-            SleepNightSummary(
-                totalAsleepMinutes: b.asleep,
-                deepMinutes: b.deep,
-                remMinutes: b.rem
-            )
-        }
+        return summarizeSleepNights(samples.map(Self.segment), timeZone: timeZone)
     }
 
     // ────────────────────────────────────────────────────────────── //
@@ -129,17 +116,11 @@ public final class HealthKitHistoryReader: HealthHistoryReader, @unchecked Senda
         // Restrict to actual-asleep windows (matches Flutter / Kotlin
         // "overnight only" semantic — in-bed-while-awake samples
         // shouldn't pull the average down).
-        let windows = try await categorySamples(type: sleepType, start: start, end: end)
-            .filter { sample in
-                switch sample.value {
-                case HKCategoryValueSleepAnalysis.awake.rawValue,
-                     HKCategoryValueSleepAnalysis.inBed.rawValue:
-                    return false
-                default:
-                    return true
-                }
-            }
-            .map { SleepWindow(start: $0.startDate, end: $0.endDate) }
+        let sleep = try await categorySamples(type: sleepType, start: start, end: end).map(Self.segment)
+        let windows = groupIntoNights(sleep).flatMap { night in
+            night.segments.filter { $0.kind.isAsleep }
+                .map { SleepWindow(start: $0.start, end: $0.end, nightEnd: night.end) }
+        }
 
         let resting: [(Date, Double)] = try await quantitySamples(type: restingType, start: start, end: end)
             .map { ($0.startDate, $0.quantity.doubleValue(for: hrPerMinute)) }
@@ -206,12 +187,6 @@ public final class HealthKitHistoryReader: HealthHistoryReader, @unchecked Senda
             }
             healthStore.execute(query)
         }
-    }
-
-    private func startOfDay(for date: Date, in timeZone: TimeZone) -> Date {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = timeZone
-        return cal.startOfDay(for: date)
     }
 }
 #endif
